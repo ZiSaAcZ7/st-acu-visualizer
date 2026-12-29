@@ -4,9 +4,9 @@
   "requires": [],
   "optional": [],
   "js": "index.js",
-  "author": "Crino (Upstream) / Personal Fork",
+  "author": "Crino (Upstream) / ZiSaAcZ7",
   "version": "18.1.0",
-  "homePage": "",
+  "homePage": "https://github.com/ZiSaAcZ7/st-acu-visualizer",
   "auto_update": false,
   "minimum_client_version": "1.12.13"
 }
