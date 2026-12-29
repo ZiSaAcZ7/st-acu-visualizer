@@ -1,6 +1,12 @@
 # 数据库可视化前端（ST 精简版）
 
-基于上游 [shuiyue-cmyk/st-acu-visualizer](https://github.com/shuiyue-cmyk/st-acu-visualizer)（`V17.7.7`）Fork 的个人精简维护版，面向原版 **SillyTavern** 与数据库扩展 [AlbusKen/shujuku](https://github.com/AlbusKen/shujuku)（当前已适配 **`2.2.2`**）。
+> [!IMPORTANT]
+> **这不是一个应当被正常升级的版本，仅仅是一个个人自用的精简分支。**
+> - 本分支**不会有任何后续的功能更新**，仅可能会对作者的自用环境进行版本适配方面的更新。
+> - **不推荐原版插件的使用者切换到本分支**（会少功能），除非你和作者的需求恰好完全一致而简单。
+> - 如需完整功能或持续维护，请继续使用原版 [`shuiyue-cmyk/st-acu-visualizer`](https://github.com/shuiyue-cmyk/st-acu-visualizer) 或社区主流维护分支。
+
+基于上游 [shuiyue-cmyk/st-acu-visualizer](https://github.com/shuiyue-cmyk/st-acu-visualizer)（`V17.7.7`，纯 MIT 提交 `bf7cee0`）Fork 的个人精简维护版，面向原版 **SillyTavern** 与数据库扩展 [AlbusKen/shujuku](https://github.com/AlbusKen/shujuku)（当前已适配 **`2.2.2`**）。
 
 定位很简单：**去掉非核心功能，只保留最稳妥的数据库表格可视化与基础编辑，让前端设置随酒馆本体跨设备同步，并自带低雾无色「液态玻璃·暗红」主题。**
 
@@ -78,4 +84,4 @@
 
 ## 许可证
 
-本仓库基于 `shuiyue-cmyk/st-acu-visualizer` 衍生，继续遵循原仓库的 [LICENSE](LICENSE)（MITNC-1.0）。
+本仓库基于上游 `shuiyue-cmyk/st-acu-visualizer` `V17.7.7`（纯 MIT 提交 `bf7cee0`）衍生，继续采用最宽松的标准 [MIT License](LICENSE)。
