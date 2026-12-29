@@ -2,7 +2,7 @@
     'use strict';
     
     const SCRIPT_ID = 'acu_visualizer_ui_v20_pagination';
-    const EXT_VERSION = '18.0.0'; // 个人精简分支，基于 shuiyue-cmyk/st-acu-visualizer V17.7.7
+    const EXT_VERSION = '18.1.0'; // 个人精简分支，基于 shuiyue-cmyk/st-acu-visualizer V17.7.7
     const EXT_SETTINGS_KEY = 'acu_visualizer_personal'; // 跟随酒馆本体 extension_settings 保存
     const STORAGE_KEY_TABLE_ORDER = 'acu_table_order';
     const STORAGE_KEY_ACTION_ORDER = 'acu_action_order';
@@ -106,6 +106,25 @@
     // 字面量 "null"，既污染显示与搜索，又会被 readCellValue 兜底当成真实内容写回库。
     const cellText = (cell) => (cell === null || cell === undefined ? '' : String(cell));
 
+    // 遮罩防拖选误关：只有鼠标按下与松开都在遮罩本身时才关闭弹窗，
+    // 防止在输入框里拖选文字松手落到窗外导致编辑内容丢失。
+    const bindBackdropClose = ($overlay, selectorClass, onClose) => {
+        let downOnBackdrop = false;
+        $overlay.on('mousedown', (e) => {
+            downOnBackdrop = !!e && e.target && e.target.classList && e.target.classList.contains(selectorClass);
+        });
+        $overlay.on('click', (e) => {
+            const isBackdrop = !!e && e.target && e.target.classList && e.target.classList.contains(selectorClass);
+            if (downOnBackdrop && isBackdrop) onClose();
+            downOnBackdrop = false;
+        });
+    };
+
+    const hasAnyDataRows = (data) => {
+        if (!data || typeof data !== 'object') return false;
+        return Object.keys(data).some((k) => k.startsWith('sheet_') && Array.isArray(data[k]?.content) && data[k].content.length > 1);
+    };
+
     const TAB_DASHBOARD = 'acu_tab_dashboard_home';
     const STORAGE_KEY_DASH_CONFIG = 'acu_dash_config_v1';
     let isDashEditing = false;
@@ -121,6 +140,15 @@
     // meta.persisted=false 提示的节流时间戳
     let lastUnpersistedToastTs = 0;
     let isEditingOrder = false;
+    let dirtyUpdateDuringOrderEdit = false;
+    let docAutoCloseHandler = null;
+    const STORAGE_KEY_DASH_COLLAPSE = 'acu_dash_collapse_state';
+    let embeddedDashCollapsed = (() => {
+        try {
+            const v = localStorage.getItem(STORAGE_KEY_DASH_COLLAPSE);
+            return v === null ? true : v === 'true';
+        } catch (_) { return true; }
+    })();
     let currentDiffMap = new Set();
     let observer = null;
     let columnResizeObserver = null;
@@ -185,33 +213,36 @@
             return result;
         },
         handleUpdate: (incomingData, meta) => {
-            // 不再让 _suppressNext 吞掉 DB 的填表完成通知：前一次保存的 2 秒抑制窗口
-            // 会挡住 DB 在填表结束时发的 _notifyTableUpdate，导致表格更新了前端没刷新。
-            // 填表流程的更新通知应始终放行。
-            if (isEditingOrder) return;
-            // 批量删循环期间的通知直接吞掉：循环结束会统一全量重拉，避免中间态被回灌
+            if (isEditingOrder) {
+                dirtyUpdateDuringOrderEdit = true;
+                return;
+            }
             if (bulkOpActive) return;
-            // DB 9.0 通知第二参 meta.persisted=false 表示本次更新只改了运行时内存、
-            // 未落盘聊天（如 restore/运行时导入）——照常刷新但提示重载后会消失，
-            // 避免用户把内存态误当已保存。
             const notPersisted = !!(meta && meta.persisted === false);
-            // 通知到达 = DB 数据已更新：失效全部缓存，走 renderInterface(true) 让 getTableData(true)
-            // 从 DB 统一 clone + 重算 diffMap（若走 renderInterface(false)，getTableData(false) 缓存
-            // 命中会重置 lastTableDataRefreshed，diffMap 高亮陈旧——交叉验证确认的缺陷）。
-            // 不手动 clone incomingData：通知时 DB 已换新引用，重拉即最新，避免双 clone。
+            // 记录刷新前的展示数据与指纹，用于在外部自动填表后自动推进高亮基线，
+            // 避免高亮只依赖「填表开始」回调而越积越多。
+            const prevData = (!isSaving && cachedTableData) ? cachedTableData : null;
+            const prevFp = prevData ? lightFingerprint(prevData) : null;
+            const prevHasRows = hasAnyDataRows(prevData);
             lastRawTableRef = null;
             lastTableSetFingerprint = '';
             lastTableDataRefreshed = true;
-            // handleUpdate 由用户操作触发(updateCell/updateRow/deleteRow/insertRow 通知),频率低,
-            // 恢复全量重拉(cachedTableData=null):指纹采样会漏检 DB 侧中间行/删表修改(第二轮审查
-            // P1-1-A/B 实证),全量 clone ~6ms 可接受;fillPoll/catchupPoll 仍走 partial 保性能。
             cachedTableData = null;
-            // 外部数据变更 = 行下标可能位移：清掉按「点击时刻下标」记录的待删/选中态，
-            // 否则确认删除时会按旧下标删错行（9.0 row_id 为稳定身份，前端只有下标）。
             const hadRowIntent = pendingDeletes.size > 0 || selectedRows.size > 0;
             pendingDeletes.clear();
             pendingDeleteRowIds.clear();
             selectedRows.clear();
+            try {
+                const nextData = getTableData(true);
+                if (!isSaving && nextData) {
+                    const nextFp = lightFingerprint(nextData);
+                    if (!prevData || !prevHasRows) {
+                        saveSnapshot(nextData);
+                    } else if (nextFp !== prevFp) {
+                        saveSnapshot(prevData);
+                    }
+                }
+            } catch (_) {}
             renderInterface(true);
             if (hadRowIntent && window.toastr) {
                 window.toastr.info('数据已更新，待删除/选中标记已清除，请重新选择。', '', { timeOut: 3000 });
@@ -3025,6 +3056,7 @@ ${allTableNames.map(tName => {
         dialog.find('#cfg-show-dash').on('change', function() {
             const checked = $(this).is(':checked');
             saveConfig({ showDashboard: checked });
+            if (!checked && getActiveTabState() === TAB_DASHBOARD) closePanel();
             renderInterface(false);
         });
         dialog.find('#cfg-dash-pos').on('change', function() { saveConfig({ dashboardPosition: $(this).val() }); renderInterface(false); });
@@ -3118,7 +3150,7 @@ ${allTableNames.map(tName => {
             if (activeTab === tName) renderInterface(false);
         });
         dialog.find('.acu-visibility-toggle').on('click', function() {
-            const tName = $(this).data('table');
+            const tName = $(this).attr('data-table');
             let currentList = getHiddenTables();
             if (currentList.includes(tName)) {
                 currentList = currentList.filter(n => n !== tName);
@@ -3126,6 +3158,7 @@ ${allTableNames.map(tName => {
             } else {
                 currentList.push(tName);
                 $(this).removeClass('fa-eye').addClass('fa-eye-slash');
+                if (getActiveTabState() === tName) closePanel();
             }
             saveHiddenTables(currentList);
             renderInterface(false);
@@ -3138,7 +3171,7 @@ ${allTableNames.map(tName => {
         });
         dialog.find('#btn-enter-sort').click(() => { dialog.remove(); toggleOrderEditMode(); });
         dialog.find('#dlg-close').click(() => { dialog.remove(); renderInterface(false); });
-        dialog.on('click', function(e) { if ($(e.target).hasClass('acu-edit-overlay')) dialog.remove(); });
+        bindBackdropClose(dialog, 'acu-edit-overlay', () => dialog.remove());
     };
 
         
@@ -3195,8 +3228,8 @@ ${allTableNames.map(tName => {
                     }
                 }
             } else {
-                // 首次创建或位置变更
-                let isCollapsed = true; 
+                // 首次创建或位置变更：记住上次展开/收起态（存储满时内存态仍生效）
+                let isCollapsed = embeddedDashCollapsed;
                 if (isDashEditing) isCollapsed = false;
 
                 const $container = $('<div class="acu-embedded-dashboard-container" style="margin-top: 6px; width: 100%; clear: both;"></div>');
@@ -3257,10 +3290,14 @@ ${allTableNames.map(tName => {
                     const isCurrentlyCollapsed = (currentOpacity === '0' || $wrapper.css('height') === '0px');
 
                     if (isCurrentlyCollapsed) {
+                        embeddedDashCollapsed = false;
+                        try { localStorage.setItem(STORAGE_KEY_DASH_COLLAPSE, 'false'); } catch (_) {}
                         $wrapper.css({ 'height': (window.innerWidth <= 768 ? 'auto' : '500px'), 'opacity': '1', 'padding': '0' });
                         $header.css({ 'border-radius': '12px 12px 0 0', 'margin-bottom': '-1px' });
                         $container.find('#acu-btn-dash-edit-emb').css('display', 'inline-flex');
                     } else {
+                        embeddedDashCollapsed = true;
+                        try { localStorage.setItem(STORAGE_KEY_DASH_COLLAPSE, 'true'); } catch (_) {}
                         $wrapper.css({ 'height': '0', 'opacity': '0', 'padding': '0' });
                         $header.css({ 'border-radius': '12px', 'margin-bottom': '0' });
                         $container.find('#acu-btn-dash-edit-emb').hide();
@@ -3448,7 +3485,10 @@ ${allTableNames.map(tName => {
 
         const findKey = (keyword, exact = false) => {
             if (!keyword) return null;
-            return Object.keys(tables).find(k => exact ? k === keyword : k.includes(keyword));
+            const keys = Object.keys(tables);
+            if (keys.includes(keyword)) return keyword;
+            if (exact) return null;
+            return keys.find(k => k.includes(keyword)) || null;
         };
 
         let _cfgChanged = false;
@@ -4169,7 +4209,7 @@ const checkRowChanged = (realIdx, row) => {
         if (useHeavyFastPath) {
             displayTotal = totalRaw;
             const totalPagesFast = Math.ceil(displayTotal / itemsPerPage) || 1;
-            if (currentPage > totalPagesFast) currentPage = 1;
+            if (currentPage > totalPagesFast) currentPage = totalPagesFast;
             if (currentPage < 1) currentPage = 1;
             const startIdx = (currentPage - 1) * itemsPerPage;
             const endIdx = Math.min(startIdx + itemsPerPage, totalRaw);
@@ -4199,12 +4239,14 @@ const checkRowChanged = (realIdx, row) => {
                 if (!currentSearchTerm) return items;
                 const term = String(currentSearchTerm).toLowerCase();
                 // 逐格 toLowerCase + some() 短路(匹配列靠前即停),单次过滤比整行 join 快
-                return items.filter(item => item.data && item.data.some(cell => cellText(cell).toLowerCase().includes(term)));
+                return items.filter(item => Array.isArray(item.data) && item.data.slice(1).some(cell => cellText(cell).toLowerCase().includes(term)));
             };
             const doSort = (items) => {
                 items.sort((a, b) => {
-                    if (a.hasChange && !b.hasChange) return -1;
-                    if (!a.hasChange && b.hasChange) return 1;
+                    if (config.highlightNew) {
+                        if (a.hasChange && !b.hasChange) return -1;
+                        if (!a.hasChange && b.hasChange) return 1;
+                    }
                     if (isReversed) return b.originalIndex - a.originalIndex;
                     return a.originalIndex - b.originalIndex;
                 });
@@ -4217,7 +4259,7 @@ const checkRowChanged = (realIdx, row) => {
                 // 失效锚用 dataVersion(只在 getTableData 产生新 clone 时递增),不用 rows 引用——
                 // rows 数组每次 processJsonData content.slice(1) 重建,引用锚会永不命中(第二轮
                 // 审查 explore-61 实证)。
-                const cacheKey = tableName + '\u0001' + currentSearchTerm + '\u0001' + (isReversed ? 'r' : 'f') + '\u0001' + dataVersion;
+                const cacheKey = tableName + '\u0001' + currentSearchTerm + '\u0001' + (isReversed ? 'r' : 'f') + '\u0001' + (config.highlightNew ? 'h1' : 'h0') + '\u0001' + dataVersion;
                 if (searchCacheKey === cacheKey && searchCacheResult) {
                     processedRows = searchCacheResult;
                 } else {
@@ -4233,7 +4275,7 @@ const checkRowChanged = (realIdx, row) => {
 
             displayTotal = processedRows.length;
             const totalPages = Math.ceil(displayTotal / itemsPerPage) || 1;
-            if (currentPage > totalPages) currentPage = 1;
+            if (currentPage > totalPages) currentPage = totalPages;
             if (currentPage < 1) currentPage = 1;
             const startIdx = (currentPage - 1) * itemsPerPage;
             const endIdx = startIdx + itemsPerPage;
@@ -4302,12 +4344,14 @@ const checkRowChanged = (realIdx, row) => {
                         <div class="acu-card-header">
                             <input type=\"checkbox\" class=\"acu-card-checkbox\" data-row-key=\"${escapeHtml(rowKey)}\" ${isSelected ? 'checked' : ''} style=\"${isMultiSelectMode ? 'visibility:visible;' : 'visibility:hidden;'}\">
                             <span class="acu-card-index">${showDefaultIndex ? '#' + (realIndex + 1) : ''}</span>
-                            <span class="acu-cell acu-editable-title" data-key="${escapeHtml(tableData.key)}" data-tname="${escapeHtml(tableName)}" data-row="${realIndex}" data-col="${titleColIndex}" title="点击编辑标题">${escapeHtml(cardTitle)}</span>
+                            <span class="acu-cell acu-editable-title ${rowClass}" data-key="${escapeHtml(tableData.key)}" data-tname="${escapeHtml(tableName)}" data-row="${realIndex}" data-col="${titleColIndex}" title="点击编辑标题">${escapeHtml(cardTitle)}</span>
                         </div>
                         <div class="acu-card-body">`;
             let gridHtml = ''; let fullHtml = '';
-            row.forEach((cell, cIdx) => {
-                if (cIdx > 0 && cIdx !== titleColIndex) {
+            const colLen = Math.max(row.length, headers.length + 1);
+            for (let cIdx = 1; cIdx < colLen; cIdx++) {
+                const cell = cIdx < row.length ? row[cIdx] : '';
+                if (cIdx !== titleColIndex) {
                     const headerName = headers[cIdx - 1] || `属性${cIdx}`;
                     // 保留 cellStr 绑定：下方 grid/full 视图分支用未 trim 的 cellStr.length > 50
                     // 决定长文本走整行还是走宫格。归一用 cellText，阈值语义与基线保持一致。
@@ -4341,11 +4385,19 @@ const checkRowChanged = (realIdx, row) => {
                          }
                     }
                 }
-            });
+            }
             if (gridHtml) html += `<div class="acu-card-main-grid">${gridHtml}</div>`;
             if (fullHtml) html += `<div class="acu-card-full-area">${fullHtml}</div>`;
             html += `   </div></div>`;
         });
+        if (displayTotal === 0 && !currentSearchTerm && isTableEditAllowed()) {
+            html += `<div style="grid-column:1 / -1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:28px 16px; color:var(--acu-text-sub); font-size:13px;">
+                <span>当前表格暂无数据</span>
+                <button class="acu-btn-block acu-btn-empty-insert-row" data-key="${escapeHtml(tableData.key)}" data-tname="${escapeHtml(tableName)}" style="width:auto; padding:8px 18px; gap:6px;">
+                    <i class="fa-solid fa-plus"></i> 新增一行
+                </button>
+            </div>`;
+        }
         html += `</div></div>`;
         if (displayPages > 1) {
              html += `<div class="acu-panel-footer"><button class="acu-page-btn" data-page="${currentPage - 1}" ${currentPage===1?'disabled':''}><i class="fa-solid fa-angle-left"></i></button>`;
@@ -4394,26 +4446,25 @@ const checkRowChanged = (realIdx, row) => {
             e.stopPropagation();
         });
         
-        $('body').off('click.acu_autoclose').on('click.acu_autoclose', function(e) {
+        $('body').off('click.acu_autoclose');
+        if (docAutoCloseHandler) {
+            try { document.removeEventListener('click', docAutoCloseHandler, false); } catch (_) {}
+        }
+        docAutoCloseHandler = function(e) {
             if (isEditingOrder) return;
-            
             if (!$('#acu-data-area').hasClass('visible')) return;
-
             const $target = $(e.target);
-            
             if ($target.closest('.acu-wrapper').length) return;
-
             if ($target.closest('.acu-cell-menu').length) return;
-            if ($target.closest('.acu-menu-backdrop').length) return; // backdrop 自带关闭逻辑，勿连带 closePanel
+            if ($target.closest('.acu-menu-backdrop').length) return;
             if ($target.closest('.acu-edit-overlay').length) return;
             if ($target.closest('.acu-popup-overlay').length) return;
             if ($target.closest('.acu-quick-view-overlay').length) return;
-            
             if ($target.closest('#send_textarea, #send_but, #send_form, .bottom_bar_container').length) return;
             if ($target.is('input, textarea') || $target.prop('isContentEditable')) return;
-
             closePanel();
-        });
+        };
+        try { document.addEventListener('click', docAutoCloseHandler, false); } catch (_) {}
 
         const switchTab = (tableName) => {
             isMultiSelectMode = false;
@@ -4463,7 +4514,7 @@ const checkRowChanged = (realIdx, row) => {
         $('.acu-nav-btn').off('click').on('click', function(e) {
             e.stopPropagation(); 
             if (isEditingOrder) return;
-            const tableName = $(this).data('table');
+            const tableName = $(this).attr('data-table');
             if ($(this).hasClass('active')) { closePanel(); } else { switchTab(tableName); }
         });
         
@@ -4505,7 +4556,7 @@ const checkRowChanged = (realIdx, row) => {
                 if (!p) return;
                 currentPage = p;
                 globalScrollTop = 0;
-                const tableName = $('.acu-nav-btn.active').data('table');
+                const tableName = $('.acu-nav-btn.active').attr('data-table');
                 if (tableName && tables[tableName]) {
                     $('#acu-data-area').html(renderTableContent(tables[tableName], tableName));
                     bindDataAreaEvents();
@@ -4515,11 +4566,15 @@ const checkRowChanged = (realIdx, row) => {
         
         const bindDataAreaEvents = () => {
             $('#acu-btn-close').off('click').on('click', function(e) { e.stopPropagation(); closePanel(); });
+            $('.acu-btn-empty-insert-row').off('click').on('click', function(e) {
+                e.stopPropagation();
+                insertBlankRow($(this).attr('data-tname'), $(this).attr('data-key'));
+            });
 
             $('#acu-btn-multiselect').off('click').on('click', function(e) {
                 e.stopPropagation();
                 isMultiSelectMode = true;
-                const tableName = $('.acu-nav-btn.active').data('table');
+                const tableName = $('.acu-nav-btn.active').attr('data-table');
                 if (tableName && tables[tableName]) {
                     $('#acu-data-area').html(renderTableContent(tables[tableName], tableName));
                     bindDataAreaEvents();
@@ -4529,7 +4584,7 @@ const checkRowChanged = (realIdx, row) => {
             $('#acu-btn-exit-multiselect').off('click').on('click', function(e) {
                 e.stopPropagation();
                 isMultiSelectMode = false;
-                const tableName = $('.acu-nav-btn.active').data('table');
+                const tableName = $('.acu-nav-btn.active').attr('data-table');
 
                 Array.from(selectedRows.values()).forEach(item => {
                     if (item.tableName === tableName) {
@@ -4557,7 +4612,7 @@ const checkRowChanged = (realIdx, row) => {
             $('.acu-card-checkbox').off('change').on('change', function(e) {
                 e.stopPropagation();
                 const rowKey = $(this).data('row-key');
-                const tableName = $('.acu-nav-btn.active').data('table');
+                const tableName = $('.acu-nav-btn.active').attr('data-table');
                 const $card = $(this).closest('.acu-data-card');
                 const rowIndex = parseInt($card.find('.acu-editable-title').data('row'));
                 const key = $card.find('.acu-editable-title').data('key');
@@ -4619,16 +4674,23 @@ const checkRowChanged = (realIdx, row) => {
             // 大表（几千行纪要）上逐字重算会明显卡输入。180ms 足够连续输入合并成一次。
             let searchDebounceTimer = null;
             const runSearchRender = () => {
-                const tableName = $('.acu-nav-btn.active').data('table');
+                const tableName = $('.acu-nav-btn.active').attr('data-table');
                 if (!tableName || !tables[tableName]) return;
                 const fullHtml = renderTableContent(tables[tableName], tableName);
                 const $temp = $('<div>').html(fullHtml);
-                // 用 contents().appendTo 搬节点，避免 .html() 再序列化一遍又重新解析
-                // （原写法等于对同一份 HTML 走三遍：build → parse → serialize+parse）
                 const $dst = $('.acu-panel-content').empty();
                 $temp.find('.acu-panel-content').contents().appendTo($dst);
                 const $dstTitle = $('.acu-panel-title').empty();
                 $temp.find('.acu-panel-title').contents().appendTo($dstTitle);
+                const $newFooter = $temp.find('.acu-panel-footer');
+                const $oldFooter = $('#acu-data-area .acu-panel-footer');
+                if ($newFooter.length) {
+                    if ($oldFooter.length) $oldFooter.replaceWith($newFooter);
+                    else $('#acu-data-area').append($newFooter);
+                } else if ($oldFooter.length) {
+                    $oldFooter.remove();
+                }
+                bindDataAreaEvents();
                 bindDynamicContentEvents();
                 bindScrollFade($('.acu-panel-content, .acu-dash-container, .acu-dash-npc-grid'));
             };
@@ -4650,7 +4712,7 @@ const checkRowChanged = (realIdx, row) => {
                 const $panel = $('#acu-data-area');
                 const startHeight = $panel.height();
                 const startY = e.clientY;
-                const tableName = $(handle).data('table');
+                const tableName = $(handle).attr('data-table');
                 
                 const onMove = function(moveE) {
                     const dy = moveE.clientY - startY;
@@ -4685,7 +4747,7 @@ const checkRowChanged = (realIdx, row) => {
                 e.preventDefault(); e.stopPropagation();
                 
                 const activeBtn = $('.acu-nav-btn.active');
-                const tableName = activeBtn.data('table');
+                const tableName = activeBtn.attr('data-table');
                 
                 if (tableName) {
                      const heights = getTableHeights();
@@ -4700,7 +4762,7 @@ const checkRowChanged = (realIdx, row) => {
             
             $('#acu-btn-switch-style').off('click').on('click', function(e) {
                 e.preventDefault(); e.stopPropagation();
-                const tableName = $(this).data('table');
+                const tableName = $(this).attr('data-table');
                 const styles = getTableStyles();
                 const current = styles[tableName] || 'list';
                 styles[tableName] = current === 'grid' ? 'list' : 'grid';
@@ -4717,8 +4779,11 @@ const checkRowChanged = (realIdx, row) => {
 
             $('#acu-btn-refresh, #acu-btn-refresh-emb').off('click').on('click', async (e) => {
                 e.stopPropagation();
+                if (bulkOpActive) {
+                    try { if (window.toastr) window.toastr.info('正在删除，请稍候...', '', { timeOut: 2000 }); } catch (_) {}
+                    return;
+                }
                 if (pendingDeletes.size > 0) {
-                    // 批量删直连 DB API，需在此单独过闸门。
                     if (!isTableEditAllowed()) {
                         pendingDeletes.clear(); pendingDeleteRowIds.clear();
                         isMultiSelectMode = false; selectedRows.clear();
@@ -4729,8 +4794,8 @@ const checkRowChanged = (realIdx, row) => {
                     const api = getCore().getDB();
                     if (!api || !api.deleteRow) return;
                     const group = {};
+                    let totalPlanned = 0;
                     for (const k of pendingDeletes) {
-                        // 表名本身可能含 "-row-"；用最后一个分隔符并校验纯数字后缀解析。
                         const sep = k.lastIndexOf('-row-');
                         if (sep > 0) {
                             const suffix = k.slice(sep + 5);
@@ -4738,27 +4803,25 @@ const checkRowChanged = (realIdx, row) => {
                                 const tableName = k.slice(0, sep);
                                 if (!group[tableName]) group[tableName] = [];
                                 group[tableName].push(Number(suffix));
+                                totalPlanned++;
                             }
                         }
                     }
+                    const frozenRowIds = new Map(pendingDeleteRowIds);
+                    const startChatId = (() => {
+                        try { const ctx = getHostCtx(); return (ctx && typeof ctx.getCurrentChatId === 'function') ? ctx.getCurrentChatId() : null; }
+                        catch (_) { return null; }
+                    })();
                     let failedRows = 0;
                     let failedTableNames = [];
-                    // 复验用的表快照：pendingDeletes 记的是「勾选时刻的行下标」，
-                    // 若期间 DB 发生无通知写入（工作台「一键追平」等）导致行插入/删除，
-                    // 同一行下标已指向别的行。deleteRow 不可逆，故删除前按 row_id 复验：
-                    // 不一致就跳过该行并计入失败，走既有提示通道，绝不按陈旧下标删错行。
-                    // 注意 getTableData() 以 sheetId 为键，而 group 以表名为键，
-                    // 必须经 processJsonData 还原「表名 → sheetKey」映射后才能取到 content。
-                    let verifyTables = null;
-                    // 复验快照同样取自 DB 活引用（理由见 readLiveTableData）：缓存克隆可能
-                    // 因「同 key 整表原地替换」而陈旧，拿它比对 row_id 等于没比。取不到才退回缓存。
-                    try { verifyTables = processJsonData(readLiveTableData() || getTableData(true) || {}); } catch (_) { verifyTables = null; }
-                    const isRowStillSame = (t, r) => {
-                        // 无 row_id 可比（老库/脏数据）时保持既有行为，不额外拦截。
-                        const expected = pendingDeleteRowIds.get(`${t}-row-${r}`);
+                    let abortedByChatSwitch = false;
+                    let completedRows = 0;
+                    const checkRowStillSameLive = (t, r) => {
+                        const expected = frozenRowIds.get(`${t}-row-${r}`);
                         if (expected === undefined || expected === null || expected === '') return true;
                         try {
-                            const entry = verifyTables && verifyTables[t];
+                            const liveTables = processJsonData(readLiveTableData() || getTableData(true) || {});
+                            const entry = liveTables && liveTables[t];
                             const content = entry && Array.isArray(entry.rows) ? entry.rows : null;
                             const row = Array.isArray(content) ? content[r] : null;
                             if (!Array.isArray(row)) return false;
@@ -4767,44 +4830,70 @@ const checkRowChanged = (realIdx, row) => {
                             return String(actual) === expected;
                         } catch (_) { return false; }
                     };
-                    // 批量删期间挂起 handleUpdate：循环中每次 deleteRow 都触发 DB 通知，
-                    // 通知到达时 deleteRow 的 await 未落定，getTableData(true) 会拉到中间态，
-                    // 该中间态一旦被写路径回灌就是 data_replace 冲突源（DB 作者指出的高危模式）。
-                    // 循环结束统一全量重拉刷新，挂起期间到达的通知视作已覆盖。
+                    const $refreshBtn = $('#acu-btn-refresh, #acu-btn-refresh-emb');
+                    const prevBtnHtml = $refreshBtn.html();
                     bulkOpActive = true;
+                    $refreshBtn.prop('disabled', true).html('<i class="fa-solid fa-spinner fa-spin"></i>');
+                    if (totalPlanned > 1) {
+                        try { if (window.toastr) window.toastr.info(`正在删除 ${totalPlanned} 行，请稍候...`, '', { timeOut: 2500 }); } catch (_) {}
+                    }
                     try {
-                        for (const t in group) {
-                            const rows = group[t].sort((a,b) => b - a);
+                        outerLoop: for (const t in group) {
+                            const rows = group[t].sort((a, b) => b - a);
                             for (const r of rows) {
-                                if (!isRowStillSame(t, r)) {
-                                    // 行已易位：拒绝按陈旧下标删除，计入失败让用户知情。
-                                    failedRows++; if (!failedTableNames.includes(t)) failedTableNames.push(t);
+                                const nowChatId = (() => {
+                                    try { const ctx = getHostCtx(); return (ctx && typeof ctx.getCurrentChatId === 'function') ? ctx.getCurrentChatId() : null; }
+                                    catch (_) { return startChatId; }
+                                })();
+                                if (startChatId !== null && nowChatId !== startChatId) {
+                                    abortedByChatSwitch = true;
+                                    break outerLoop;
+                                }
+                                if (!checkRowStillSameLive(t, r)) {
+                                    failedRows++;
+                                    if (!failedTableNames.includes(t)) failedTableNames.push(t);
                                     continue;
                                 }
                                 try {
                                     const res = await api.deleteRow(t, r + 1);
-                                    // DB 8.9 deleteRow 只返回 true/false；放宽为 res !== true 防御未来返回 -1 等
                                     if (res !== true) { failedRows++; if (!failedTableNames.includes(t)) failedTableNames.push(t); }
-                                } catch (e) { failedRows++; if (!failedTableNames.includes(t)) failedTableNames.push(t); console.warn('[ACU-API] deleteRow 失败:', e); }
+                                    else completedRows++;
+                                } catch (err) {
+                                    failedRows++;
+                                    if (!failedTableNames.includes(t)) failedTableNames.push(t);
+                                    console.warn('[ACU-API] deleteRow 失败:', err);
+                                }
                             }
                         }
                     } finally {
                         bulkOpActive = false;
+                        $refreshBtn.prop('disabled', false).html(prevBtnHtml);
                     }
                     pendingDeletes.clear();
                     pendingDeleteRowIds.clear();
                     isMultiSelectMode = false;
                     selectedRows.clear();
-                    if (window.toastr) {
-                        if (failedRows === 0) window.toastr.success('删除成功');
-                        else window.toastr.warning(`删除部分完成：${failedRows} 行失败（${failedTableNames.join('、') || '未知表'}），请检查数据库状态。`);
-                    }
+                    try {
+                        if (window.toastr) {
+                            if (abortedByChatSwitch) {
+                                const remain = Math.max(0, totalPlanned - completedRows - failedRows);
+                                window.toastr.warning(`检测到已切换聊天，已中止删除（剩余 ${remain} 行未处理）。`, '', { timeOut: 4000 });
+                            } else if (failedRows === 0) {
+                                window.toastr.success('删除成功');
+                            } else {
+                                window.toastr.warning(`删除部分完成：${failedRows} 行失败（${failedTableNames.join('、') || '未知表'}），请检查数据库状态。`, '', { timeOut: 4000 });
+                            }
+                        }
+                    } catch (_) {}
                     cachedTableData = null;
                     lastRawTableRef = null;
                     lastTableSetFingerprint = '';
+                    try { const _after = getTableData(true); if (_after) saveSnapshot(_after); } catch (_) {}
+                    currentDiffMap.clear();
                     renderInterface(true);
                 } else {
-                    cachedTableData = null; const _d = getTableData(true); if(_d) saveSnapshot(_d); currentDiffMap.clear(); renderInterface(true); if (window.toastr) window.toastr.info('已刷新');
+                    cachedTableData = null; const _d = getTableData(true); if (_d) saveSnapshot(_d); currentDiffMap.clear(); renderInterface(true);
+                    try { if (window.toastr) window.toastr.info('已刷新'); } catch (_) {}
                 }
             });
 
@@ -4830,7 +4919,7 @@ const checkRowChanged = (realIdx, row) => {
                 if (window.toastr) window.toastr.error('设置面板打开失败');
             }
         });
-        $('#acu-btn-cancel-mode').off('click').on('click', (e) => { e.stopPropagation(); isEditingOrder = false; renderInterface(false); });
+        $('#acu-btn-cancel-mode').off('click').on('click', (e) => { e.stopPropagation(); isEditingOrder = false; if (dirtyUpdateDuringOrderEdit) { dirtyUpdateDuringOrderEdit = false; cachedTableData = null; renderInterface(true); } else { renderInterface(false); } });
         $('#acu-btn-save-mode').off('click').on('click', (e) => { e.stopPropagation(); toggleOrderEditMode(); });
         $('#acu-btn-open-db').off('click').on('click', async function(e) {
             e.preventDefault(); e.stopPropagation();
@@ -5021,49 +5110,58 @@ const checkRowChanged = (realIdx, row) => {
                 const CATCHUP_MAX_MS = 10 * 60 * 1000; // 10 分钟硬上限
                 const apiDB = core.getDB();
                 // stopCatchupPoll 为模块级定义（见 IIFE 顶层），此处直接引用
+                let catchupSawChange = false;
+                const isCatchupBtnBusy = () => {
+                    try {
+                        const root = doc.getElementById('acu-app-v2');
+                        if (!root) return false;
+                        const btns = root.querySelectorAll('button');
+                        for (const b of btns) {
+                            const txt = (b.textContent || '').trim();
+                            if (/追平中|正在追平|正在补齐/.test(txt)) return true;
+                            if (b.disabled && /追平/.test(txt)) return true;
+                        }
+                    } catch (_) {}
+                    return false;
+                };
                 const finishCatchup = (saved) => {
-                    if (!catchupTimer) return; // 已结束（幂等守卫）
+                    if (!catchupTimer) return;
                     stopCatchupPoll();
-                    // 追平结束：清缓存 + 强制重拉 + 重渲染（含选项表），并把当前态存为新基线
                     cachedTableData = null;
                     lastRawTableRef = null;
                     lastTableSetFingerprint = '';
                     currentDiffMap.clear();
-                    // 追平结束全量重拉：行下标已重排，清按旧下标的待删/选中态防删错行
                     pendingDeletes.clear();
                     pendingDeleteRowIds.clear();
                     selectedRows.clear();
                     try { const d = getTableData(true); if (d) saveSnapshot(d); } catch (e) { console.error('[ACU] 追平结束重拉失败:', e); }
                     try { renderInterface(true); } catch (e) { console.error('[ACU] 追平结束刷新失败:', e); }
-                    if (window.toastr) window.toastr.success(saved ? '追平完成，数据已刷新。' : '追平结束，数据已刷新。', '', { timeOut: 2500 });
+                    if (catchupSawChange) {
+                        try { if (window.toastr) window.toastr.success(saved ? '追平完成，数据已刷新。' : '追平结束，数据已刷新。', '', { timeOut: 2500 }); } catch (_) {}
+                    }
                 };
-                // 连点保护：新点击先停掉旧轮询;同时停填表轮询(双向互斥,防 1.5s+2s 叠加重建)
                 stopCatchupPoll();
                 stopFillPoll();
                 catchupStable = 0;
                 catchupStartTs = Date.now();
-                // 首 tick 前先同步采样基线，避免把"追平刚开始还没写"误判为稳定
                 try {
                     if (apiDB && typeof apiDB.exportTableAsJson === 'function') {
                         catchupLastFp = lightFingerprint(apiDB.exportTableAsJson());
                     }
-                } catch (_) { /* 采样失败，下一 tick 补基线 */ }
+                } catch (_) {}
                 catchupTimer = setInterval(() => {
                     try {
                         if (Date.now() - catchupStartTs > CATCHUP_MAX_MS) { finishCatchup(false); return; }
-                        if (inEditingContext()) return; // 用户编辑/弹窗打开中不打扰
+                        if (inEditingContext()) return;
+                        if (isCatchupBtnBusy()) { catchupStable = 0; return; }
                         if (!apiDB || typeof apiDB.exportTableAsJson !== 'function') { stopCatchupPoll(); return; }
                         const fp = lightFingerprint(apiDB.exportTableAsJson());
                         if (catchupLastFp !== null && fp !== catchupLastFp) {
-                            catchupStable = 0; // 数据还在变：追平进行中
-                            // 即时刷新：追平/填表后前端不即时刷新是用户反馈的痛点——DB 追平不调
-                            // _notifyTableUpdate(契约),这里数据一变就 renderInterface(true) 让用户实时看到
-                            // 追平写入的楼层;性能由 P1-1 按表克隆兜底(只克隆变化的 sheet,非全表)。
-                            // 与 fillPoll 的「变化即刷新」语义对齐,追平结束无需再等稳定窗口才刷新。
+                            catchupSawChange = true;
+                            catchupStable = 0;
                             lastRawTableRef = null;
                             lastTableSetFingerprint = '';
                             lastTableDataRefreshed = true;
-                            // 追平写入会增删行：按旧下标的待删/选中态失效，防止确认删除删错行
                             pendingDeletes.clear();
                             pendingDeleteRowIds.clear();
                             selectedRows.clear();
@@ -5097,8 +5195,10 @@ const checkRowChanged = (realIdx, row) => {
         const currentStyle = savedStyles[tableName] || 'list';
 
         let gridHtml = ''; let fullHtml = '';
-        row.forEach((cell, cIdx) => {
-             if (cIdx > 0) {
+        const qvColLen = Math.max(row.length, Array.isArray(headers) ? headers.length : 0);
+        for (let cIdx = 1; cIdx < qvColLen; cIdx++) {
+            const cell = cIdx < row.length ? row[cIdx] : '';
+            {
                 const headerName = headers[cIdx] || `属性${cIdx}`;
                 const cellStr = cellText(cell);
                 const displayCell = cellStr.trim();
@@ -5116,8 +5216,8 @@ const checkRowChanged = (realIdx, row) => {
                         gridHtml += `<div class="acu-cell acu-grid-item" style="cursor:default"><div class="acu-grid-label">${escHeader}</div><div class="acu-grid-value">${contentHtml}</div></div>`;
                      }
                 }
-             }
-        });
+            }
+        }
         
         const html = `
             <div class="acu-quick-view-overlay${overlayThemeClass(config.theme)}">
@@ -5137,28 +5237,30 @@ const checkRowChanged = (realIdx, row) => {
         
         const close = () => $('.acu-quick-view-overlay').remove();
         $('#qv-close').click(close);
-        $('.acu-quick-view-overlay').click((e) => {
-             if ($(e.target).hasClass('acu-quick-view-overlay')) close();
-        });
+        bindBackdropClose($('.acu-quick-view-overlay'), 'acu-quick-view-overlay', close);
     };
 
     const toggleOrderEditMode = () => {
         if (isEditingOrder) {
             const { $ } = getCore();
             const newOrder = [];
-            $('.acu-nav-tabs-area .acu-nav-btn').each(function() { const t = $(this).data('table'); if(t && t!==TAB_DASHBOARD) newOrder.push(t); });
-            // 隐藏表不渲染按钮，直接存 newOrder 会把它们从 savedOrder 剔除；
-            // 取消隐藏后会全部沉底。把仍存在但不在 DOM 序里的表按原相对顺序插回队尾。
-            // 用当前数据集合做存在性过滤，已删表不回插（免死名永久滞留存储）。
+            $('.acu-nav-tabs-area .acu-nav-btn').each(function() { const t = $(this).attr('data-table'); if (t && t !== TAB_DASHBOARD) newOrder.push(t); });
+            // 保留隐藏表及其他角色卡的专属表顺序，避免跨卡排序时丢失已有顺序。
             try {
-                const knownTables = new Set(Object.keys(getTableData() || {}));
-                getSavedTableOrder().forEach(n => { if (!newOrder.includes(n) && knownTables.has(n)) newOrder.push(n); });
+                const prevOrder = getSavedTableOrder() || [];
+                prevOrder.forEach(n => { if (n && !newOrder.includes(n)) newOrder.push(n); });
             } catch (_) {}
             saveTableOrder(newOrder);
             const newActionOrder = [];
-            $('.acu-nav-actions-area .acu-action-btn').each(function() { if(this.id) newActionOrder.push(this.id); });
+            $('.acu-nav-actions-area .acu-action-btn').each(function() { if (this.id) newActionOrder.push(this.id); });
             saveActionOrder(newActionOrder);
             isEditingOrder = false;
+            if (dirtyUpdateDuringOrderEdit) {
+                dirtyUpdateDuringOrderEdit = false;
+                cachedTableData = null;
+                renderInterface(true);
+                return;
+            }
         } else {
             isEditingOrder = true;
         }
@@ -5371,56 +5473,7 @@ const checkRowChanged = (realIdx, row) => {
         });
         menu.find('#act-insert').click(async () => {
             closeAll();
-            // insertRow 直连 DB API，不经过 saveDataToDatabaseImpl，需在此单独过闸门。
-            if (!isTableEditAllowed()) { notifyEditBlocked(); return; }
-            const rawData = getTableData();
-            if (rawData && rawData[tableKey]?.content) {
-                const sheet = rawData[tableKey];
-                const headers = sheet.content[0] || [];
-                const colCount = headers.length || 2;
-                // 不再伪造 row_id（在 SQLite 存储模式下 row_id 是主键，伪造会触发静默写入失败）。
-                // 改为构造以列名为键的数据对象交给 DB 的 insertRow，让 DB 自行处理主键与持久化。
-                const newRowObj = {};
-                for (let c = 0; c < colCount; c++) {
-                    const colName = headers[c];
-                    if (!colName) continue;
-                    // row_id 列跳过，交给 DB 自增；其余列置空。
-                    // 只认 row_id/首列——正则匹配「编号」会误跳「道具编号」等合法业务列。
-                    if (c === 0 || colName === 'row_id' || colName === 'row_id ') continue;
-                    newRowObj[colName] = '';
-                }
-                const api = getCore().getDB();
-                const hasInsertApi = !!(api && typeof api.insertRow === 'function');
-                if (window.toastr) window.toastr.info('正在插入新行...');
-                let ok = false;
-                try {
-                    if (hasInsertApi) {
-                        const result = await api.insertRow(tableName, newRowObj);
-                        ok = (result !== false && result !== -1 && result !== null && result !== undefined);
-                    }
-                } catch (e) { console.warn('[ACU-API] insertRow 调用失败:', e); ok = false; }
-                // 有 insertRow 时 DB 已拒绝本次精确写，不得降级全量 data_replace；
-                // 直接报告失败，避免全量保存路径再弹一条互相矛盾的 toast。
-                if (!ok && hasInsertApi) {
-                    if (window.toastr) window.toastr.error('插入新行失败：数据库未接受本次写入，请稍后重试。');
-                    return;
-                }
-                // 仅当旧库完全没有 insertRow 时才允许全量保存兜底；位置语义对齐 DB
-                // insertRow（始终表尾 push），不伪造 row_id。
-                if (!ok) {
-                    const newRow = headers.map(() => '');
-                    sheet.content.push(newRow);
-                    let savedOk = false;
-                    try { savedOk = (await saveDataToDatabase(rawData, false)) === true; } catch (e) { console.warn('[ACU-API] 兜底保存异常:', e); }
-                    if (!savedOk) {
-                        sheet.content.pop(); // 保存失败:回滚幻影行,避免缓存残留
-                        if (window.toastr) window.toastr.error('插入新行失败，已回滚。');
-                        return;
-                    }
-                } else {
-                    // 成功路径：让 DB 的更新回调驱动刷新，无需手动 render。
-                }
-            }
+            await insertBlankRow(tableName, tableKey);
         });
 
         menu.find('#act-edit-card').click(() => {
@@ -5434,6 +5487,48 @@ const checkRowChanged = (realIdx, row) => {
                 }
             }
         });
+    };
+
+    const insertBlankRow = async (tableName, tableKey) => {
+        if (!isTableEditAllowed()) { notifyEditBlocked(); return false; }
+        const rawData = getTableData();
+        if (!rawData || !rawData[tableKey]?.content) return false;
+        const sheet = rawData[tableKey];
+        const headers = sheet.content[0] || [];
+        const colCount = headers.length || 2;
+        const newRowObj = {};
+        for (let c = 0; c < colCount; c++) {
+            const colName = headers[c];
+            if (!colName) continue;
+            if (c === 0 || colName === 'row_id' || colName === 'row_id ') continue;
+            newRowObj[colName] = '';
+        }
+        const api = getCore().getDB();
+        const hasInsertApi = !!(api && typeof api.insertRow === 'function');
+        try { if (window.toastr) window.toastr.info('正在插入新行...'); } catch (_) {}
+        let ok = false;
+        try {
+            if (hasInsertApi) {
+                const result = await api.insertRow(tableName, newRowObj);
+                ok = (result !== false && result !== -1 && result !== null && result !== undefined);
+            }
+        } catch (e) { console.warn('[ACU-API] insertRow 调用失败:', e); ok = false; }
+        if (!ok && hasInsertApi) {
+            try { if (window.toastr) window.toastr.error('插入新行失败：数据库未接受本次写入，请稍后重试。'); } catch (_) {}
+            return false;
+        }
+        if (!ok) {
+            const newRow = headers.map(() => '');
+            sheet.content.push(newRow);
+            let savedOk = false;
+            try { savedOk = (await saveDataToDatabase(rawData, false)) === true; } catch (e) { console.warn('[ACU-API] 兜底保存异常:', e); }
+            if (!savedOk) {
+                sheet.content.pop();
+                try { if (window.toastr) window.toastr.error('插入新行失败，已回滚。'); } catch (_) {}
+                return false;
+            }
+        }
+        return true;
     };
 
     const showCardEditModal = (row, headers, tableName, rowIndex, tableKey) => {
@@ -5450,10 +5545,12 @@ const checkRowChanged = (realIdx, row) => {
         const openRowId = readRowId(tableKey, rowIndex);
         const openHeaders = Array.isArray(headers) ? headers.slice() : [];
 
-        const inputsHtml = displayRow.map((cell, idx) => {
+        const editColLen = Math.max(displayRow.length, openHeaders.length);
+        const paddedRow = [];
+        for (let i = 0; i < editColLen; i++) paddedRow.push(i < displayRow.length ? displayRow[i] : '');
+        const inputsHtml = paddedRow.map((cell, idx) => {
             if (idx === 0) return '';
-            const headerName = headers[idx] || `Column ${idx}`;
-            // 用 cellText 而非 `cell || ''`：后者会把 0 / false 这类合法值当成空。
+            const headerName = openHeaders[idx] || `Column ${idx}`;
             const val = cellText(cell);
             return `
                 <div class="acu-card-edit-field">
@@ -5507,7 +5604,7 @@ const checkRowChanged = (realIdx, row) => {
             }
             if (!identityBroken && Array.isArray(freshHeaders)) {
                 // 任一输入框对应列的表头与打开时不一致即判定列已位移
-                for (let i = 0; i < displayRow.length; i++) {
+                for (let i = 0; i < editColLen; i++) {
                     if (i === 0) continue;
                     if (cellText(freshHeaders[i]) !== cellText(openHeaders[i])) { identityBroken = true; break; }
                 }
@@ -5591,13 +5688,14 @@ const checkRowChanged = (realIdx, row) => {
                         lastRawTableRef = null;
                         lastTableSetFingerprint = '';
                         renderInterface(true);
-                        if (window.toastr) window.toastr.error('保存失败，已回滚并刷新。');
+                        try { if (window.toastr) window.toastr.error('保存失败，已回滚并刷新（弹窗已保留以便重试）。'); } catch (_) {}
+                        return;
                     }
                 }
             }
             closeDialog();
         });
-        dialog.on('click', function(e) { if ($(e.target).hasClass('acu-edit-overlay')) closeDialog(); });
+        bindBackdropClose(dialog, 'acu-edit-overlay', closeDialog);
     };
 
     const showEditDialog = (content, onSave) => {
@@ -5620,7 +5718,7 @@ const checkRowChanged = (realIdx, row) => {
         const closeDialog = () => dialog.remove();
         dialog.find('#dlg-cancel').click(closeDialog);
         dialog.find('#dlg-save').click(() => { onSave(dialog.find('textarea').val()); closeDialog(); });
-        dialog.on('click', function(e) { if ($(e.target).hasClass('acu-edit-overlay')) closeDialog(); });
+        bindBackdropClose(dialog, 'acu-edit-overlay', closeDialog);
     };
 
     
@@ -5845,7 +5943,7 @@ const checkRowChanged = (realIdx, row) => {
             renderInterface(false);
             close();
         });
-        dialog.on('click', function(e) { if ($(e.target).hasClass('acu-edit-overlay')) close(); });
+        bindBackdropClose(dialog, 'acu-edit-overlay', close);
     };
 
     const init = () => {

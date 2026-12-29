@@ -5,7 +5,7 @@
   "optional": [],
   "js": "index.js",
   "author": "Crino (Upstream) / Personal Fork",
-  "version": "18.0.0",
+  "version": "18.1.0",
   "homePage": "",
   "auto_update": false,
   "minimum_client_version": "1.12.13"
