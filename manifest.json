@@ -4,9 +4,9 @@
   "requires": [],
   "optional": [],
   "js": "index.js",
-  "author": "Crino",
-  "version": "17.7.7",
-  "homePage": "https://github.com/shuiyue-cmyk/st-acu-visualizer",
-  "auto_update": true,
+  "author": "Crino (Upstream) / Personal Fork",
+  "version": "18.0.0",
+  "homePage": "",
+  "auto_update": false,
   "minimum_client_version": "1.12.13"
 }
